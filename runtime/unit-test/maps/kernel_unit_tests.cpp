@@ -10,6 +10,7 @@
 #include <boost/interprocess/interprocess_fwd.hpp>
 #include <boost/interprocess/managed_shared_memory.hpp>
 #include "bpf_map/userspace/fix_hash_map.hpp"
+#include "bpf_map/userspace/var_hash_map.hpp"
 #include <cstddef>
 #include <cstring>
 #include <functional>
@@ -52,7 +53,7 @@ static void test_hashmap(std::string memory_name = SHM_NAME,
 	auto &mem = *shm.mem;
 
 	long long key, next_key, first_key, value;
-	hash_map_impl map(mem, 2, sizeof(key), sizeof(value));
+	var_size_hash_map_impl map(mem, sizeof(key), sizeof(value), 2, 0);
 	key = 1;
 	value = 1234;
 	/* Insert key=1 element. */
@@ -154,7 +155,7 @@ static void test_hashmap_sizes(std::string memory_name = SHM_NAME,
 
 	for (i = 1; i <= 512; i <<= 1)
 		for (j = 1; j <= 1 << 18; j <<= 1) {
-			hash_map_impl map(mem, 2, i, j);
+			var_size_hash_map_impl map(mem, i, j, 2, 0);
 			usleep(10);
 		}
 }
@@ -296,10 +297,14 @@ TEST_CASE("test_hashmap_percpu (kernel)", "[kernel]")
 }
 
 #define VALUE_SIZE 3
-static inline void fill_hashmap(hash_map_impl &map, int max_entries)
+static inline var_size_hash_map_impl
+helper_fill_hashmap(int max_entries, managed_shared_memory &mem)
 {
 	int i, ret;
 	long long key, value[VALUE_SIZE] = {};
+
+	var_size_hash_map_impl map(mem, sizeof(key), sizeof(value), max_entries,
+				   0);
 
 	for (i = 0; i < max_entries; i++) {
 		key = i;
@@ -307,6 +312,8 @@ static inline void fill_hashmap(hash_map_impl &map, int max_entries)
 		ret = map.elem_update(&key, value, BPF_NOEXIST);
 		REQUIRE((ret == 0 && "Unable to update hash map"));
 	}
+
+	return map;
 }
 
 static void test_hashmap_walk(std::string memory_name = SHM_NAME,
@@ -318,8 +325,7 @@ static void test_hashmap_walk(std::string memory_name = SHM_NAME,
 	long long key, value[VALUE_SIZE], next_key;
 	bool next_key_valid = true;
 
-	hash_map_impl map(mem, max_entries, sizeof(key), sizeof(value));
-	fill_hashmap(map, max_entries);
+	auto map = helper_fill_hashmap(max_entries, mem);
 
 	const auto lookup_helper = [&](const void *key, void *value) -> long {
 		auto returned_value = map.elem_lookup(key);
@@ -530,7 +536,8 @@ TEST_CASE("test_map_large (kernel)", "[kernel][large_memory]")
 	} key;
 	int i, value;
 
-	hash_map_impl map(mem, MAP_SIZE, sizeof(key), sizeof(value));
+	var_size_hash_map_impl map(mem, sizeof(key), sizeof(value), MAP_SIZE,
+				   0);
 	const auto lookup_helper = [&](const void *key, void *value) -> long {
 		auto returned_value = map.elem_lookup(key);
 		if (!returned_value)
@@ -578,8 +585,7 @@ run_parallel(int tasks, std::function<void(int idx)> fn,
 TEST_CASE("test_map_stress (kernel)", "[kernel]")
 {
 	const auto start_and_run_task = [&](void (*fn)(std::string, bool),
-					    const char *shm_name,
-					    size_t shm_size = 20 << 20) {
+					    const char *shm_name) {
 		run_parallel(
 			100,
 			[=](int idx) {
@@ -588,15 +594,14 @@ TEST_CASE("test_map_stress (kernel)", "[kernel]")
 					shm_name, idx);
 				fn(shm_name, false);
 			},
-			std::make_unique<shm_initializer>(shm_name, true,
-							  shm_size));
+			std::make_unique<shm_initializer>(shm_name, true));
 	};
 
 	start_and_run_task(test_hashmap, "_SHM__PARALLEL_TEST_HASHMAP");
 	start_and_run_task(test_hashmap_percpu,
 			   "_SHM__PARALLEL_TEST_HASHMAP_PERCPU");
 	start_and_run_task(test_hashmap_sizes,
-			   "_SHM__PARALLEL_TEST_HASHMAP_SIZES", 128 << 20);
+			   "_SHM__PARALLEL_TEST_HASHMAP_SIZES");
 
 	start_and_run_task(test_arraymap, "_SHM__PARALLEL_TEST_ARRAYMAP");
 	start_and_run_task(test_arraymap_percpu,
@@ -609,7 +614,7 @@ TEST_CASE("test_map_stress (kernel)", "[kernel]")
 #define DO_UPDATE 1
 #define DO_DELETE 0
 
-static int map_update_retriable(hash_map_impl &map, const void *key,
+static int map_update_retriable(var_size_hash_map_impl &map, const void *key,
 				const void *value, int flags, int attempts,
 				std::mutex &lock)
 {
@@ -634,7 +639,7 @@ static int map_update_retriable(hash_map_impl &map, const void *key,
 	return 0;
 }
 
-static int map_delete_retriable(hash_map_impl &map, const void *key,
+static int map_delete_retriable(var_size_hash_map_impl &map, const void *key,
 				int attempts, std::mutex &lock)
 {
 	int delay = rand() % MIN_DELAY_RANGE_US;
@@ -659,7 +664,7 @@ static int map_delete_retriable(hash_map_impl &map, const void *key,
 }
 
 static void test_update_delete(unsigned int fn, int do_update,
-			       hash_map_impl &map,
+			       var_size_hash_map_impl &map,
 			       const char *shm_name, std::mutex &lock)
 {
 	int i, key, value, err;
@@ -698,7 +703,8 @@ TEST_CASE("test_map_parallel (kernel)", "[kernel][large_memory]")
 
 	int i, key = 0, value = 0, j = 0;
 
-	hash_map_impl map(mem, MAP_SIZE, sizeof(key), sizeof(value));
+	var_size_hash_map_impl map(mem, sizeof(key), sizeof(value), MAP_SIZE,
+				   0);
 	std::mutex lock;
 again:
 	/* Use the same fd in children to add elements to this map:
@@ -751,9 +757,45 @@ again:
 		goto again;
 }
 
-// Creation-flag enforcement (BPF_F_RDONLY/BPF_F_WRONLY) lives in
-// bpf_map_handler and is covered by test_map_flags_enforcement.cpp. This
-// case exercises the preallocated LRU backend directly over real SHM.
+TEST_CASE("test_map_rdonly (kernel)", "[kernel]")
+{
+	shm_initializer shm(SHM_NAME, true);
+	auto &mem = *shm.mem;
+	int key = 0, value = 0;
+
+	var_size_hash_map_impl map(mem, sizeof(key), sizeof(value), MAP_SIZE,
+				   BPF_F_RDONLY);
+	key = 1;
+	value = 1234;
+	/* Try to insert key=1 element. */
+	REQUIRE((map.elem_update(&key, &value, BPF_ANY, true) < 0 &&
+		 errno == EPERM));
+
+	/* Check that key=1 is not found. */
+	REQUIRE((map.elem_lookup(&key, true) == nullptr && errno == ENOENT));
+	REQUIRE((map.map_get_next_key(&key, &value, true) < 0 &&
+		 errno == ENOENT));
+}
+
+TEST_CASE("test_map_wronly (kernel)", "[kernel]")
+{
+	shm_initializer shm(SHM_NAME, true);
+	auto &mem = *shm.mem;
+	int key = 0, value = 0;
+
+	var_size_hash_map_impl map(mem, sizeof(key), sizeof(value), MAP_SIZE,
+				   BPF_F_WRONLY);
+	key = 1;
+	value = 1234;
+	/* Insert key=1 element. */
+	REQUIRE(map.elem_update(&key, &value, BPF_ANY, true) == 0);
+
+	/* Check that reading elements and keys from the map is not allowed. */
+	REQUIRE((map.elem_lookup(&key, true) == nullptr && errno == EPERM));
+	REQUIRE((map.map_get_next_key(&key, &value, true) < 0 &&
+		 errno == EPERM));
+}
+
 TEST_CASE("test_lru_hashmap (kernel)", "[kernel]")
 {
 	shm_initializer shm(SHM_NAME, true);
