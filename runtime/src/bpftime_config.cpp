@@ -2,9 +2,7 @@
 #include "spdlog/spdlog.h"
 #include <cerrno>
 #include <string_view>
-#include <optional>
 #include <limits>
-#include <type_traits>
 #include <algorithm>
 
 using namespace bpftime;
@@ -81,49 +79,25 @@ const agent_bootstrap_config &get_agent_bootstrap_config() noexcept
 	return bootstrap_config;
 }
 } // namespace bpftime
-// Helper function to parse and validate numeric environment variables
-template<typename T>
-static std::optional<T> parse_numeric_env(const char* env_name, 
-                                          T min_value = std::numeric_limits<T>::min(),
-                                          T max_value = std::numeric_limits<T>::max())
+// Parse a bounded numeric environment variable. Absent, empty or malformed
+// values leave the destination untouched; out-of-range values are clamped.
+template <typename T>
+static bool parse_numeric_env(const char *env_name, T &out,
+			      T min_value = std::numeric_limits<T>::min(),
+			      T max_value = std::numeric_limits<T>::max()) noexcept
 {
-	const char* env_str = std::getenv(env_name);
-	if (env_str == nullptr) {
-		return std::nullopt;
-	}
-
-	try {
-		// Parse based on type
-		T value;
-		if constexpr (std::is_same_v<T, int>) {
-			value = std::stoi(env_str);
-		} else if constexpr (std::is_same_v<T, long>) {
-			value = std::stol(env_str);
-		} else if constexpr (std::is_unsigned_v<T>) {
-			value = static_cast<T>(std::stoull(env_str));
-		} else {
-			// Fallback for other types
-			value = static_cast<T>(std::stoll(env_str));
-		}
-		
-		if (value < min_value) {
-			SPDLOG_WARN("{} value {} is below minimum {}, using minimum",
-			           env_name, value, min_value);
-			return min_value;
-		}
-		
-		if (value > max_value) {
-			SPDLOG_WARN("{} value {} exceeds maximum {}, using maximum",
-			           env_name, value, max_value);
-			return max_value;
-		}
-		
-		SPDLOG_INFO("Setting {} to: {}", env_name, value);
-		return value;
-	} catch (...) {
-		SPDLOG_ERROR("Invalid value for {}: {}", env_name, env_str);
-		return std::nullopt;
-	}
+	const char *env_str = std::getenv(env_name);
+	if (env_str == nullptr || env_str[0] < '0' || env_str[0] > '9')
+		return false;
+	errno = 0;
+	char *end = nullptr;
+	unsigned long long value = strtoull(env_str, &end, 10);
+	if (errno != 0 || end == env_str || *end != '\0')
+		return false;
+	value = std::min(value, static_cast<unsigned long long>(max_value));
+	value = std::max(value, static_cast<unsigned long long>(min_value));
+	out = static_cast<T>(value);
+	return true;
 }
 
 static void process_token(const std::string_view &token, runtime_config &config)
@@ -190,25 +164,21 @@ runtime_config bpftime::construct_runtime_config_from_env() noexcept
 		runtime_config.enable_frida_fuzzy_backtracer = true;
 	}
 
-	if (auto bytes = parse_numeric_env<int>("BPFTIME_PROBE_READ_WINDOW_BYTES", 0, 512))
-		runtime_config.probe_read_window_bytes = *bytes;
-	if (auto pre = parse_numeric_env<int>("BPFTIME_PROBE_READ_LOOKBEHIND_BYTES", 0, 512))
-		runtime_config.probe_read_lookbehind_bytes = *pre;
+	parse_numeric_env("BPFTIME_PROBE_READ_WINDOW_BYTES",
+			  runtime_config.probe_read_window_bytes, 0u, 512u);
+	parse_numeric_env("BPFTIME_PROBE_READ_LOOKBEHIND_BYTES",
+			  runtime_config.probe_read_lookbehind_bytes, 0u, 512u);
 	runtime_config.probe_read_lookbehind_bytes =
 		std::min(runtime_config.probe_read_lookbehind_bytes,
 			 runtime_config.probe_read_window_bytes);
 
-	// Parse shared memory size with validation (1MB min, 10GB max)
-	if (auto shm_size = parse_numeric_env<int>("BPFTIME_SHM_MEMORY_MB", 1, 10240)) {
-		runtime_config.shm_memory_size = *shm_size;
-	}
+	// Shared memory size in MB, clamped to the 1 MB .. 10 GB range.
+	parse_numeric_env("BPFTIME_SHM_MEMORY_MB",
+			  runtime_config.shm_memory_size, 1, 10240);
 
-	// Parse max FD count with validation
-	if (auto max_fd = parse_numeric_env<size_t>("BPFTIME_MAX_FD_COUNT", 
-	                                             MIN_MAX_FD_COUNT, 
-	                                             MAX_MAX_FD_COUNT)) {
-		runtime_config.max_fd_count = *max_fd;
-	}
+	parse_numeric_env("BPFTIME_MAX_FD_COUNT",
+			  runtime_config.max_fd_count, MIN_MAX_FD_COUNT,
+			  MAX_MAX_FD_COUNT);
 
 	const char *vm_name = std::getenv("BPFTIME_VM_NAME");
 
@@ -250,16 +220,12 @@ runtime_config bpftime::construct_runtime_config_from_env() noexcept
 	    enable_gdrcopy != nullptr && enable_gdrcopy[0] == '1') {
 		runtime_config.enable_gpu_gdrcopy = true;
 	}
-	if (auto max_bytes = parse_numeric_env<unsigned long>(
-		    "BPFTIME_GPU_ARRAY_GDRCOPY_MAX_PER_KEY_BYTES", 0ul,
-		    1024ul * 1024ul * 1024ul)) {
-		runtime_config.gpu_gdrcopy_max_per_key_bytes =
-			static_cast<uint64_t>(*max_bytes);
-	}
-	if (auto v = parse_numeric_env<uint64_t>("BPFTIME_MAP_GPU_THREAD_COUNT")) {
-		runtime_config.map_gpu_thread_count = *v;
+	parse_numeric_env("BPFTIME_GPU_ARRAY_GDRCOPY_MAX_PER_KEY_BYTES",
+			  runtime_config.gpu_gdrcopy_max_per_key_bytes,
+			  uint64_t(0), uint64_t(1024) * 1024 * 1024);
+	if (parse_numeric_env("BPFTIME_MAP_GPU_THREAD_COUNT",
+			      runtime_config.map_gpu_thread_count))
 		runtime_config.has_map_gpu_thread_count = true;
-	}
 	errno = saved_errno;
 	return runtime_config;
 }
