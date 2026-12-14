@@ -4,6 +4,8 @@
 #include "driver_types.h"
 #include "nv_attach_impl.hpp"
 #include <bpf_attach_ctx.hpp>
+#include <algorithm>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <cstdlib>
@@ -76,6 +78,24 @@ std::mutex g_cuda_watcher_mutex;
 std::thread *g_cuda_watcher_thread = nullptr;
 std::shared_ptr<std::atomic<bool>> g_cuda_watcher_stop_flag;
 
+// The lanes of a warp publish their helper requests one after another, each
+// only once the previous one has been answered, so a sleep between polls is
+// paid once per lane. The watcher therefore polls without sleeping for a short
+// window after each request, then backs off exponentially; an idle watcher
+// settles at kHelperPollMaxSleep between polls.
+constexpr std::chrono::microseconds kHelperPollSpinWindow(100);
+constexpr std::chrono::microseconds kHelperPollMinSleep(1);
+constexpr std::chrono::microseconds kHelperPollMaxSleep(1000);
+
+inline void helper_poll_pause()
+{
+#if defined(__x86_64__)
+	__builtin_ia32_pause();
+#elif defined(__aarch64__)
+	asm volatile("yield");
+#endif
+}
+
 void stop_cuda_watcher_thread_at_exit()
 {
 	std::thread *thread_to_join = nullptr;
@@ -119,9 +139,16 @@ void bpf_attach_ctx::start_cuda_watcher_thread()
 	auto flag = cuda_ctx->cuda_watcher_should_stop;
 	cuda_watcher_thread = std::thread([flag, this]() {
 		auto *ctx = cuda_ctx.get();
+		auto spin_until = std::chrono::steady_clock::now() +
+				  kHelperPollSpinWindow;
+		auto idle_sleep = kHelperPollMinSleep;
 
 		while (!flag->load()) {
-			if (ctx != nullptr && ctx->cuda_shared_mem->flag1 == 1) {
+			// An atomic load, so that flag1 is re-read on every
+			// iteration of the spin phase.
+			if (ctx != nullptr &&
+			    __atomic_load_n(&ctx->cuda_shared_mem->flag1,
+					    __ATOMIC_ACQUIRE) == 1) {
 				ctx->cuda_shared_mem->flag1 = 0;
 				auto req_id = ctx->cuda_shared_mem->request_id;
 
@@ -294,9 +321,17 @@ void bpf_attach_ctx::start_cuda_watcher_thread()
 				ctx->cuda_shared_mem->flag2 = 1;
 				std::atomic_thread_fence(
 					std::memory_order_seq_cst);
+				spin_until = std::chrono::steady_clock::now() +
+					     kHelperPollSpinWindow;
+				idle_sleep = kHelperPollMinSleep;
+			} else if (std::chrono::steady_clock::now() <
+				   spin_until) {
+				helper_poll_pause();
+			} else {
+				std::this_thread::sleep_for(idle_sleep);
+				idle_sleep = std::min(idle_sleep * 2,
+						      kHelperPollMaxSleep);
 			}
-			std::this_thread::sleep_for(
-				std::chrono::milliseconds(1));
 		}
 		SPDLOG_INFO("Exiting CUDA watcher thread");
 	});
